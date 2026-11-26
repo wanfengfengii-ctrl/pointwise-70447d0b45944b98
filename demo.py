@@ -107,12 +107,86 @@ def rehearse(base, sample) -> None:
     }, ensure_ascii=False, separators=(',', ':')))
 
 
+GUARD_PARTS = [
+    {'id': 'lead', 'name': '主奏'},
+    {'id': 'harmony', 'name': '和声'},
+    {'id': 'pulse', 'name': '节拍'},
+]
+GUARD_SEATING = {'X': 'lead', 'B': 'harmony', 'C': 'pulse', 'Y': 'pulse'}
+GUARD_SOURCES = {'X': ['B', 'C'], 'B': [], 'C': [], 'Y': ['B']}
+
+
+def rehearse_guard(center_db: Path, portable_db: Path, link) -> None:
+    """Disconnected lead, then a reconnected review of the same delivery."""
+    from guard_lab import running_api
+    from tests.test_http import request
+
+    def call(base, route, body, status=200):
+        code, result = request(base, route, body)
+        expect(f'{route} HTTP status', code, status)
+        return result
+
+    with running_api(portable_db, '--portable') as portable, \
+            running_api(center_db, '--portable-url', link.url) as center:
+        link.route_to(portable)
+        session = {'session_id': 'evening'}
+        plan = {**session, 'seating': GUARD_SEATING, 'sources': GUARD_SOURCES}
+        for base in (center, portable):
+            score = call(base, 'publish', {'parts': GUARD_PARTS, 'first_frame': 10, 'last_frame': 11})
+            call(base, 'listen_plan', {**plan, 'score_id': score['score_id']})
+            call(base, 'open', session)
+        call(center, 'send', {**session, 'source': 'C', 'frame': 10,
+                              'conclusion': {'kind': 'sample', 'value': 70}})
+        confirmed = call(center, 'guard_start', {**session, 'seat': 'X', 'source': 'B',
+                                                 'frame': 10, 'lower': 60, 'upper': 90})
+        expect('guard_start confirmation', confirmed['status'], 'confirmed')
+
+        # Both ends are disconnected: the portable console keeps working offline.
+        link.route_to(None)
+        lead = call(center, 'listen', {**session, 'seat': 'X', 'frame': 10})
+        waiting_y = call(center, 'listen', {**session, 'seat': 'Y', 'frame': 10}, status=202)
+        expect('disconnected lead', (lead['value'], lead['sources']), (127, [
+            {'source': 'B', 'kind': 'range', 'lower': 60, 'upper': 90},
+            {'source': 'C', 'kind': 'sample', 'value': 70},
+        ]))
+        expect('Y still waits for B', waiting_y.get('missing'), ['B'])
+        captured = call(portable, 'capture', {**session, 'source': 'B', 'frame': 10, 'value': 60})
+        expect('portable first capture', captured['conclusion'], {'kind': 'sample', 'value': 60})
+
+        # Reconnect: the capture enters the formal chain, the lead stays unchanged.
+        link.route_to(portable)
+        synced = call(center, 'guard_sync', session)
+        expect('synced first capture', synced['conclusion'], {'kind': 'sample', 'value': 60})
+        heard_y = call(center, 'listen', {**session, 'seat': 'Y', 'frame': 10})
+        replay_x = call(center, 'listen', {**session, 'seat': 'X', 'frame': 10})
+        expect('reconnected Y', heard_y['value'], 60)
+        expect('reconnected X replay is the first delivery', replay_x, lead)
+        finished = call(center, 'finish', session)
+        report = call(center, 'report', {'closeout_id': finished['closeout_id']})
+        expect('closeout keeps the first X delivery',
+               report['seats']['X']['deliveries'], [lead])
+        expect('closeout keeps the first Y delivery',
+               report['seats']['Y']['deliveries'], [heard_y])
+        print('GUARD_SCENARIO ' + json.dumps({
+            'case_id': 'guard-v1',
+            'disconnected_lead': lead,
+            'waiting_y': waiting_y,
+            'portable_capture': captured,
+            'reconnected_y': heard_y,
+            'closeout_x': report['seats']['X']['deliveries'],
+            'oracle': ('With C at 70 and B guaranteed over [60,90] the lead clamps to 127. '
+                       'The disconnection does not touch the lead; after reconnecting, the '
+                       'portable capture 60 feeds ordinary listening, and Y then hears 60.'),
+        }, ensure_ascii=False, separators=(',', ':')))
+
+
 def main() -> int:
     try:
         path = Path(__file__).with_name('samples') / 'rehearsal.json'
         sample = json.loads(path.read_text(encoding='utf-8'))
         with TemporaryDirectory(prefix='yuqiao-demo-') as directory:
-            with create_server(Path(directory) / 'demo.sqlite') as server:
+            root = Path(directory)
+            with create_server(root / 'demo.sqlite') as server:
                 thread = Thread(target=server.serve_forever, kwargs={'poll_interval': 0.01})
                 thread.start()
                 try:
@@ -120,6 +194,10 @@ def main() -> int:
                 finally:
                     server.shutdown()
                     thread.join()
+            from guard_lab import relaying
+
+            with relaying() as link:
+                rehearse_guard(root / 'guard-center.sqlite', root / 'guard-portable.sqlite', link)
     except ScenarioMismatch as error:
         print(f'Business assertion failed: {error}', file=sys.stderr)
         return 1

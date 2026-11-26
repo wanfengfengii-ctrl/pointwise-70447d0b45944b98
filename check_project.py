@@ -1,4 +1,4 @@
-"""Run this project's full unittest suite from the repository root."""
+"""Run this project's full unittest suite and the real HTTP verification."""
 import sys
 import unittest
 
@@ -23,7 +23,16 @@ def main():
           f'expected_failures={len(result.expectedFailures)} '
           f'unexpected_successes={len(result.unexpectedSuccesses)} '
           f'result={"PASS" if successful else "FAIL"}')
-    return 0 if successful else 1
+    if not successful:
+        return 1
+    from guard_lab import verify
+
+    try:
+        verify()
+    except Exception as error:
+        print(f'GUARD VERIFY FAIL {type(error).__name__}: {error}', file=sys.stderr)
+        return 1
+    return 0
 
 
 if __name__ == '__main__':

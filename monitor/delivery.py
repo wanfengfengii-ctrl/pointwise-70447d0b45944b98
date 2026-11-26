@@ -3,6 +3,7 @@ from sqlite3 import Connection
 from monitor.mix import mix_samples
 from monitor.readiness import assess_readiness
 from monitor.receipts import append_receipt, find_receipt, last_delivered_frame
+from rehearsal.guards import guard_listen
 from rehearsal.listen_plan import get_frozen_sources
 from rehearsal.seating import get_seat
 from rehearsal.session import StageConflict, read_session
@@ -31,6 +32,10 @@ def listen_frame(connection: Connection, session_id, seat, frame) -> dict:
         return {'status': 'waiting', 'frame': frontier, 'reason': 'earlier_frame'}
 
     members = get_frozen_sources(connection, session, seat)
+    guaranteed = guard_listen(connection, session, seat, frame, members)
+    if guaranteed is not None:
+        return guaranteed
+
     readiness = assess_readiness(connection, session.session_id, frame, members)
     missing = readiness.missing
     if missing:

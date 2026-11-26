@@ -214,5 +214,131 @@ def selfcheck():
     print('GUARD_LAB center_next=2 portable_recovered=3 portable_next=5')
 
 
-if __name__ == '__main__':
+
+PARTS = [
+    {'id': 'lead', 'name': '主奏'},
+    {'id': 'harmony', 'name': '和声'},
+    {'id': 'pulse', 'name': '节拍'},
+]
+GUARD_SEATING = {'X': 'lead', 'B': 'harmony', 'C': 'pulse', 'Y': 'pulse'}
+GUARD_SOURCES = {'X': ['B', 'C'], 'B': [], 'C': [], 'Y': ['B']}
+
+
+def _call(base, route, body, status=200):
+    from tests.test_http import request
+
+    code, result = request(base, route, body)
+    if code != status:
+        raise AssertionError(f'{route}: expected HTTP {status}, received {code}: {result!r}')
+    return result
+
+
+def _prepare_pair(center, portable, session):
+    plan = {'session_id': session, 'seating': GUARD_SEATING, 'sources': GUARD_SOURCES}
+    for base in (center, portable):
+        score = _call(base, 'publish', {'parts': PARTS, 'first_frame': 10, 'last_frame': 11})
+        _call(base, 'listen_plan', {**plan, 'score_id': score['score_id']})
+        _call(base, 'open', {'session_id': session})
+
+
+def _expect_business(condition, message):
+    if not condition:
+        raise AssertionError(message)
+
+
+def guard_business():
+    """Exercise the real two-process HTTP business, both orderings, and print facts."""
+    from concurrent.futures import ThreadPoolExecutor
+    from tests.test_http import request
+
+    summary = {}
+    with TemporaryDirectory(prefix='yuqiao-guard-business-') as directory:
+        center_db = Path(directory) / 'center.sqlite'
+        portable_db = Path(directory) / 'portable.sqlite'
+        with relaying() as link, running_api(portable_db, '--portable') as portable:
+            with running_api(center_db, '--portable-url', link.url) as center:
+                link.route_to(portable)
+
+                # Ordering one: the seat leads first, then the teacher relaxes.
+                _prepare_pair(center, portable, 'evening')
+                _call(center, 'send', {'session_id': 'evening', 'source': 'C', 'frame': 10,
+                                       'conclusion': {'kind': 'sample', 'value': 70}})
+                _call(center, 'guard_start', {'session_id': 'evening', 'seat': 'X', 'source': 'B',
+                                              'frame': 10, 'lower': 60, 'upper': 90})
+                waiting_y = _call(center, 'listen', {'session_id': 'evening', 'seat': 'Y', 'frame': 10}, 202)
+                _expect_business(waiting_y.get('missing') == ['B'], f'Y should wait for B: {waiting_y!r}')
+                lead = _call(center, 'listen', {'session_id': 'evening', 'seat': 'X', 'frame': 10})
+                _expect_business(lead['value'] == 127, f'first guarantee lead should clamp to 127: {lead!r}')
+                _expect_business(lead['sources'][0] == {'source': 'B', 'kind': 'range',
+                                                        'lower': 60, 'upper': 90},
+                                 f'first lead should keep its range evidence: {lead!r}')
+                _call(center, 'guard_change', {'session_id': 'evening', 'request_id': 'w50',
+                                               'lower': 50, 'upper': 90}, 409)
+                _call(portable, 'capture', {'session_id': 'evening', 'source': 'B',
+                                            'frame': 10, 'value': 50}, 409)
+                _call(center, 'guard_change', {'session_id': 'evening', 'request_id': 'w57',
+                                               'lower': 57, 'upper': 90})
+                _call(portable, 'capture', {'session_id': 'evening', 'source': 'B',
+                                            'frame': 10, 'value': 57})
+                replay = _call(center, 'listen', {'session_id': 'evening', 'seat': 'X', 'frame': 10})
+                _expect_business(replay == lead, 'a relaxation must not change the first lead')
+
+                # Ordering two: the relaxation is settled first, with a lost answer.
+                _prepare_pair(center, portable, 'night')
+                _call(center, 'send', {'session_id': 'night', 'source': 'C', 'frame': 10,
+                                       'conclusion': {'kind': 'sample', 'value': 70}})
+                _call(center, 'guard_start', {'session_id': 'night', 'seat': 'X', 'source': 'B',
+                                              'frame': 10, 'lower': 60, 'upper': 90})
+                gate = link.arm('after', lambda exchange: exchange[1] == '/guard_range', lose=True)
+                with ThreadPoolExecutor(max_workers=1) as workers:
+                    pending = workers.submit(
+                        request, center, 'guard_change',
+                        {'session_id': 'night', 'request_id': 'w50', 'lower': 50, 'upper': 90},
+                    )
+                    observation = gate.wait()
+                    _expect_business(observation[3][0] == 200,
+                                     f'the portable console should take the range: {observation!r}')
+                    gate.resume()
+                    try:
+                        pending.result(timeout=10)
+                    except Exception:
+                        pass
+                link.route_to(None)
+                pending_lead = _call(center, 'listen', {'session_id': 'night', 'seat': 'X', 'frame': 10}, 202)
+                _expect_business('receipt_id' not in pending_lead,
+                                 f'an undecided relaxation must not hand out a receipt: {pending_lead!r}')
+                _call(portable, 'capture', {'session_id': 'night', 'source': 'B',
+                                            'frame': 10, 'value': 50})
+                link.route_to(portable)
+                resumed = _call(center, 'guard_change', {'session_id': 'night', 'request_id': 'w50',
+                                                         'lower': 50, 'upper': 90})
+                _expect_business(resumed['status'] == 'confirmed', f'resuming w50 failed: {resumed!r}')
+                _call(center, 'guard_sync', {'session_id': 'night'})
+                lead_night = _call(center, 'listen', {'session_id': 'night', 'seat': 'X', 'frame': 10})
+                _expect_business(lead_night['value'] == 120,
+                                 f'the relaxed lead should be 120: {lead_night!r}')
+                _call(center, 'guard_change', {'session_id': 'night', 'request_id': 'w50',
+                                               'lower': 52, 'upper': 90}, 409)
+                finished = _call(center, 'finish', {'session_id': 'night'})
+                report = _call(center, 'report', {'closeout_id': finished['closeout_id'], 'seat': 'X'})
+                _expect_business(report['seats']['X']['deliveries'] == [lead_night],
+                                 f'the report should keep the first lead: {report!r}')
+                summary['lead_first'] = lead
+                summary['relax_first'] = lead_night
+    print('GUARD_BUSINESS ' + json.dumps(summary, ensure_ascii=False, sort_keys=True))
+    return summary
+
+
+def verify():
+    """Whole verification entry: the relay self-check plus the real business."""
     selfcheck()
+    guard_business()
+    print('GUARD_VERIFY result=PASS')
+
+
+if __name__ == '__main__':
+    import sys
+
+    selfcheck()
+    if '--business' in sys.argv[1:]:
+        guard_business()

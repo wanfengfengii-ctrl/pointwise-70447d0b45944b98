@@ -5,10 +5,14 @@ from dataclasses import dataclass
 class SourceConclusion:
     kind: str
     value: int | None = None
+    lower: int | None = None
+    upper: int | None = None
 
     def as_json(self) -> dict:
         if self.kind == 'sample':
             return {'kind': 'sample', 'value': self.value}
+        if self.kind == 'range':
+            return {'kind': 'range', 'lower': self.lower, 'upper': self.upper}
         return {'kind': 'silence'}
 
 
