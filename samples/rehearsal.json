@@ -1,0 +1,23 @@
+{
+  "score": {
+    "parts": [
+      {"id": "lead", "name": "主奏"},
+      {"id": "harmony", "name": "和声"},
+      {"id": "pulse", "name": "节拍"}
+    ],
+    "first_frame": 10,
+    "last_frame": 11
+  },
+  "plan": {
+    "session_id": "saturday",
+    "seating": {"A": "lead", "B": "harmony", "C": "pulse"},
+    "sources": {"A": ["B", "C"], "B": ["A", "C"], "C": []}
+  },
+  "early": [
+    {"source": "A", "frame": 10, "conclusion": {"kind": "sample", "value": 80}},
+    {"source": "C", "frame": 10, "conclusion": {"kind": "sample", "value": 70}},
+    {"source": "B", "frame": 11, "conclusion": {"kind": "silence"}},
+    {"source": "C", "frame": 11, "conclusion": {"kind": "sample", "value": 12}}
+  ],
+  "late": {"source": "B", "frame": 10, "conclusion": {"kind": "sample", "value": -30}}
+}
